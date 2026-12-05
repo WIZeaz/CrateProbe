@@ -24,6 +24,24 @@ _TERMINAL_ACK_TIMEOUT_SECONDS = 300.0
 _SYNC_LOOP_SHUTDOWN_TIMEOUT_SECONDS = 10.0
 
 
+def _lease_suffix(lease_token: str) -> str:
+    """Return a filesystem-safe suffix identifying this claim.
+
+    Every claim gets a fresh lease token, so this suffix keeps a retry from
+    sharing a workspace with an execution still running under an older lease.
+    """
+    suffix = "".join(
+        ch for ch in lease_token[:12] if ch.isalnum() or ch in ("-", "_")
+    )
+    return suffix or "attempt"
+
+
+def _is_lease_rejection(exc: Exception) -> bool:
+    """True when the backend no longer recognizes this runner's lease."""
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) in (404, 409)
+
+
 class _SyncState:
     def __init__(self):
         self.status = "running"
@@ -31,6 +49,10 @@ class _SyncState:
         self.message = None
         self.wake_event = asyncio.Event()
         self.terminal_acked = asyncio.Event()
+        # Set when the backend reports that this execution no longer owns the
+        # job (retried, requeued, cancelled or recovered after a restart).
+        self.lease_lost = False
+        self.stop_event = asyncio.Event()
         self._next_seq = 1
 
     def set_terminal(self, **kwargs):
@@ -84,10 +106,19 @@ class TaskExecutor:
         )
 
         workspace_root = Path(self.config.workspace_dir)
-        job_dir = workspace_root / "jobs" / f"job{job_id}"
+        attempt_suffix = _lease_suffix(lease_token)
+        jobs_root = workspace_root / "jobs"
+        # Each claim executes in its own workspace. Reusing jobs/job{job_id}
+        # made a retry race with a previous execution that was still writing
+        # (e.g. cargo rapx's testgen/) when the backend had lost track of it,
+        # failing the retry with "Directory not empty".
+        job_dir = jobs_root / f"job{job_id}-{attempt_suffix}"
+        await asyncio.to_thread(
+            self._cleanup_stale_job_dirs, jobs_root, job_id, job_dir
+        )
         logs_dir = workspace_root / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
-        runner_log = logs_dir / f"{job_id}-runner.log"
+        runner_log = logs_dir / f"{job_id}-{attempt_suffix}-runner.log"
         stdout_log = job_dir / "stdout.log"
         stderr_log = job_dir / "stderr.log"
 
@@ -157,58 +188,99 @@ class TaskExecutor:
                 await asyncio.to_thread(self._overlay_task_files, task_dir, job_dir)
                 job_logger.info("workspace prepared", extra=job_ctx)
 
-                file_specs = {
-                    "stdout.log": (stdout_log, "append"),
-                    "stderr.log": (stderr_log, "append"),
-                    "runner.log": (runner_log, "append"),
-                }
-                for watch_path in spec.watch:
-                    file_specs[watch_path] = (job_dir / watch_path, "full")
-                reporter = TaskReporter(
-                    client=self.client,
-                    job_id=job_id,
-                    lease_token=lease_token,
-                    file_specs=file_specs,
-                    flush_interval=self.config.log_flush_interval_seconds,
-                )
-                reporter_task = asyncio.create_task(reporter.run())
+                if sync_state.lease_lost:
+                    job_logger.warning(
+                        "job lease lost during workspace preparation",
+                        extra=job_ctx,
+                    )
+                else:
+                    file_specs = {
+                        "stdout.log": (stdout_log, "append"),
+                        "stderr.log": (stderr_log, "append"),
+                        "runner.log": (runner_log, "append"),
+                    }
+                    for watch_path in spec.watch:
+                        file_specs[watch_path] = (job_dir / watch_path, "full")
+                    reporter = TaskReporter(
+                        client=self.client,
+                        job_id=job_id,
+                        lease_token=lease_token,
+                        file_specs=file_specs,
+                        flush_interval=self.config.log_flush_interval_seconds,
+                    )
+                    reporter_task = asyncio.create_task(reporter.run())
 
-                job_logger.info(
-                    "command started",
-                    extra={**job_ctx, "command_summary": spec.cmd},
-                )
-                command_started_at = time.monotonic()
-                result = await docker.run(
-                    image=spec.image,
-                    cmd=spec.cmd,
-                    workspace_dir=job_dir,
-                    container_workspace=spec.workspace,
-                    env=spec.env,
-                    cpu=spec.limits.cpu,
-                    mem=spec.limits.mem,
-                    timeout_seconds=spec.limits.timeout_seconds,
-                    stdout_log=stdout_log,
-                    stderr_log=stderr_log,
-                )
-                command_duration_ms = int(
-                    (time.monotonic() - command_started_at) * 1000
-                )
-                job_logger.info(
-                    "command finished",
-                    extra={
-                        **job_ctx,
-                        "exit_code": result.exit_code,
-                        "duration_ms": command_duration_ms,
-                    },
-                )
+                    job_logger.info(
+                        "command started",
+                        extra={**job_ctx, "command_summary": spec.cmd},
+                    )
+                    command_started_at = time.monotonic()
+                    run_task = asyncio.create_task(
+                        docker.run(
+                            image=spec.image,
+                            cmd=spec.cmd,
+                            workspace_dir=job_dir,
+                            container_workspace=spec.workspace,
+                            env=spec.env,
+                            cpu=spec.limits.cpu,
+                            mem=spec.limits.mem,
+                            timeout_seconds=spec.limits.timeout_seconds,
+                            stdout_log=stdout_log,
+                            stderr_log=stderr_log,
+                        )
+                    )
+                    stop_task = asyncio.create_task(sync_state.stop_event.wait())
+                    try:
+                        await asyncio.wait(
+                            {run_task, stop_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    except asyncio.CancelledError:
+                        run_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await run_task
+                        raise
+                    finally:
+                        stop_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await stop_task
 
-                await self._upload_artifacts(
-                    job_id, lease_token, job_dir, spec.artifacts, job_logger, job_ctx
-                )
+                    if sync_state.lease_lost:
+                        # The backend no longer owns this execution. Stop the
+                        # container and skip artifact upload and the terminal
+                        # sync (both would be rejected with a stale lease).
+                        run_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await run_task
+                        job_logger.warning(
+                            "job lease lost; container stopped", extra=job_ctx
+                        )
+                    else:
+                        result = run_task.result()
+                        command_duration_ms = int(
+                            (time.monotonic() - command_started_at) * 1000
+                        )
+                        job_logger.info(
+                            "command finished",
+                            extra={
+                                **job_ctx,
+                                "exit_code": result.exit_code,
+                                "duration_ms": command_duration_ms,
+                            },
+                        )
 
-                terminal_status = result.state.value
-                terminal_exit_code = result.exit_code
-                terminal_message = result.message
+                        await self._upload_artifacts(
+                            job_id,
+                            lease_token,
+                            job_dir,
+                            spec.artifacts,
+                            job_logger,
+                            job_ctx,
+                        )
+
+                        terminal_status = result.state.value
+                        terminal_exit_code = result.exit_code
+                        terminal_message = result.message
         except asyncio.CancelledError:
             job_logger.info("job cancelled", extra=job_ctx)
             terminal_status = "failed"
@@ -312,7 +384,21 @@ class TaskExecutor:
                 last_sync_seq = result.get("last_sync_seq", 0)
                 if seq <= last_sync_seq and payload["status"] != "running":
                     sync_state.terminal_acked.set()
+                elif payload["status"] == "running" and result.get(
+                    "status"
+                ) not in (None, "running"):
+                    # The backend moved the job out of running (backend
+                    # restart recovery, retry, cancel, ...): this execution
+                    # is no longer authoritative, so stop it instead of
+                    # letting it write into the job workspace forever.
+                    self._mark_lease_lost(
+                        sync_state, job_id, result.get("status")
+                    )
+                    break
             except Exception as exc:
+                if _is_lease_rejection(exc):
+                    self._mark_lease_lost(sync_state, job_id, exc)
+                    break
                 logger.warning(
                     "job sync failed: %s",
                     exc,
@@ -327,6 +413,15 @@ class TaskExecutor:
                 sync_state.wake_event.clear()
             except asyncio.TimeoutError:
                 pass
+
+    @staticmethod
+    def _mark_lease_lost(sync_state: _SyncState, job_id: int, reason) -> None:
+        sync_state.lease_lost = True
+        sync_state.stop_event.set()
+        logger.warning(
+            "job lease lost; stopping execution",
+            extra={"job_id": job_id, "reason": str(reason)},
+        )
 
     def _load_task_spec(self, task_dir: Path, task_id: int):
         task_toml = task_dir / "task.toml"
@@ -416,6 +511,19 @@ class TaskExecutor:
         source_dir = inner_dir if inner_dir.exists() else temp_extract_dir
         for item in source_dir.iterdir():
             shutil.move(str(item), str(job_dir))
+
+    @staticmethod
+    def _cleanup_stale_job_dirs(jobs_root: Path, job_id: int, keep: Path) -> None:
+        """Best-effort removal of workspaces left by earlier attempts.
+
+        An orphaned attempt (for example one the backend stopped tracking
+        after a restart) may still be writing into its directory, so rmtree
+        errors are ignored: the new attempt uses its own isolated directory.
+        """
+        for pattern in (f"job{job_id}", f"job{job_id}-*"):
+            for path in jobs_root.glob(pattern):
+                if path != keep:
+                    shutil.rmtree(path, ignore_errors=True)
 
     def _overlay_task_files(self, task_dir: Path, job_dir: Path) -> None:
         # Zip contents override crate files on name conflicts. task.toml is

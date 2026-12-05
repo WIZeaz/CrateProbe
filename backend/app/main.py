@@ -1120,6 +1120,7 @@ def create_app(config: Config, db_path: str) -> FastAPI:
 
         job = db.get_job(job_id)
         last_sync_seq = job.last_sync_seq if job is not None else 0
+        current_status = job.status.value if job is not None else None
 
         if applied:
             updated_job = db.get_job(job_id)
@@ -1144,7 +1145,14 @@ def create_app(config: Config, db_path: str) -> FastAPI:
                 )
                 await ws_manager.broadcast_dashboard_update(dashboard_payload)
 
-        return {"synced": applied, "last_sync_seq": last_sync_seq}
+        # The runner uses ``status`` to detect that the backend no longer
+        # considers this execution authoritative (retry, cancel, restart
+        # recovery) and stops the container.
+        return {
+            "synced": applied,
+            "last_sync_seq": last_sync_seq,
+            "status": current_status,
+        }
 
     @app.get("/api/runners/{runner_id}/tasks/{task_id}/zip")
     async def download_runner_task_zip(

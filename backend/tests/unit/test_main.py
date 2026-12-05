@@ -252,6 +252,8 @@ def test_sync_endpoint_updates_status(client):
     )
     assert response.status_code == 200
     assert response.json()["synced"] is True
+    # The runner relies on this field to detect that its lease was lost.
+    assert response.json()["status"] == "running"
 
     job_response = client.get(f"/api/jobs/{job_id}")
     assert job_response.status_code == 200

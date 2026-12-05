@@ -4,6 +4,7 @@ import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from core.models import TaskStatus
@@ -42,10 +43,10 @@ def make_config(tmp_path):
     )()
 
 
-def make_claimed(job_id=1, task_id=7):
+def make_claimed(job_id=1, task_id=7, lease_token=None):
     return {
         "job_id": job_id,
-        "lease_token": f"lease-{job_id}",
+        "lease_token": lease_token or f"lease-{job_id}",
         "crate_name": "serde",
         "version": "1.0.0",
         "task_id": task_id,
@@ -207,7 +208,7 @@ async def test_execute_claimed_job_happy_path(tmp_path, monkeypatch):
 
     await executor.execute_claimed_job(make_claimed(job_id=1, task_id=7))
 
-    job_dir = tmp_path / "jobs" / "job1"
+    job_dir = tmp_path / "jobs" / "job1-lease-1"
 
     # Task cache consulted with claimed identity.
     assert cache.calls == [(7, "deadbeef")]
@@ -249,7 +250,7 @@ async def test_execute_claimed_job_happy_path(tmp_path, monkeypatch):
     reporter = FakeReporter.instances[0]
     assert reporter.kwargs["job_id"] == 1
     assert reporter.kwargs["lease_token"] == "lease-1"
-    runner_log = tmp_path / "logs" / "1-runner.log"
+    runner_log = tmp_path / "logs" / "1-lease-1-runner.log"
     assert reporter.kwargs["file_specs"] == {
         "stdout.log": (job_dir / "stdout.log", "append"),
         "stderr.log": (job_dir / "stderr.log", "append"),
@@ -310,11 +311,11 @@ async def test_task_fetch_error_marks_job_failed_without_starting_docker(
     assert tracker["is_available"] == 0
     assert tracker["ensure_image"] == []
     assert tracker["run_calls"] == []
-    assert not (tmp_path / "jobs" / "job1").exists()
+    assert not list((tmp_path / "jobs").glob("job1*"))
     assert FakeReporter.instances == []
 
     # Terminal ack still completed via the state sync loop.
-    content = (tmp_path / "logs" / "1-runner.log").read_text()
+    content = (tmp_path / "logs" / "1-lease-1-runner.log").read_text()
     assert "task fetch failed" in content
     assert "terminal sync acked" in content
 
@@ -349,7 +350,7 @@ async def test_missing_task_toml_fails_via_task_fetch_log_path(tmp_path, monkeyp
     assert tracker["is_available"] == 0
     assert tracker["run_calls"] == []
 
-    content = (tmp_path / "logs" / "1-runner.log").read_text()
+    content = (tmp_path / "logs" / "1-lease-1-runner.log").read_text()
     assert "task fetch failed" in content
 
 
@@ -378,7 +379,7 @@ async def test_missing_artifact_path_warns_and_skips(tmp_path, monkeypatch):
     assert len(terminal) == 1
     assert terminal[0]["status"] == "completed"
 
-    content = (tmp_path / "logs" / "1-runner.log").read_text()
+    content = (tmp_path / "logs" / "1-lease-1-runner.log").read_text()
     assert "artifact path missing" in content
     assert "missing.txt" in content
 
@@ -414,7 +415,7 @@ async def test_artifact_upload_failure_does_not_fail_job(tmp_path, monkeypatch):
     assert len(terminal) == 1
     assert terminal[0]["status"] == "completed"
 
-    content = (tmp_path / "logs" / "1-runner.log").read_text()
+    content = (tmp_path / "logs" / "1-lease-1-runner.log").read_text()
     assert "artifact upload failed" in content
     assert "upload boom" in content
 
@@ -422,7 +423,7 @@ async def test_artifact_upload_failure_does_not_fail_job(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_existing_job_dir_is_wiped_and_recreated(tmp_path, monkeypatch):
     task_dir = make_task_dir(tmp_path)
-    job_dir = tmp_path / "jobs" / "job1"
+    job_dir = tmp_path / "jobs" / "job1-lease-1"
     job_dir.mkdir(parents=True)
     (job_dir / "stale.txt").write_text("old")
     client = FakeClient()
@@ -508,7 +509,7 @@ async def test_executor_logs_lifecycle_boundaries(tmp_path, monkeypatch):
 
     await executor.execute_claimed_job(make_claimed(job_id=9))
 
-    runner_log = tmp_path / "logs" / "9-runner.log"
+    runner_log = tmp_path / "logs" / "9-lease-9-runner.log"
     content = runner_log.read_text()
     assert "job started" in content
     assert "command started" in content
@@ -541,7 +542,7 @@ async def test_executor_failure_logs_traceback(tmp_path, monkeypatch):
 
     await executor.execute_claimed_job(make_claimed(job_id=10))
 
-    runner_log = tmp_path / "logs" / "10-runner.log"
+    runner_log = tmp_path / "logs" / "10-lease-10-runner.log"
     content = runner_log.read_text()
     assert "job execution failed" in content
     assert "Traceback" in content
@@ -702,3 +703,154 @@ async def test_running_sync_in_flight_does_not_ack_terminal(tmp_path):
     finally:
         sync_state.terminal_acked.set()
         await loop_task
+
+
+@pytest.mark.asyncio
+async def test_retried_attempt_uses_isolated_workspace(tmp_path, monkeypatch):
+    """Regression: a retry must not share a workspace with a live attempt.
+
+    The backend's restart recovery marks a running job failed without telling
+    the runner. A retry then re-claims the job while the old container is
+    still writing to ``jobs/job{job_id}``. The second execution wiped that
+    directory and failed with ``[Errno 39] Directory not empty: 'testgen'``.
+    """
+    task_dir = make_task_dir(tmp_path)
+    client = FakeClient()
+    tracker = new_tracker()
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    workspace_dirs = []
+
+    class OverlappingDocker(FakeDocker):
+        async def run(self, **kwargs):
+            workspace_dirs.append(kwargs["workspace_dir"])
+            self.tracker["run_calls"].append(kwargs)
+            if len(workspace_dirs) == 1:
+                first_started.set()
+                await release_first.wait()
+            # The old attempt keeps writing while the retry prepares.
+            testgen = kwargs["workspace_dir"] / "testgen"
+            testgen.mkdir(exist_ok=True)
+            (testgen / "stats.yaml").write_text("runs: 1\n")
+            return SimpleNamespace(state=TaskStatus.COMPLETED, exit_code=0, message="")
+
+    monkeypatch.setattr(
+        "runner.executor.DockerRunner", lambda **kwargs: OverlappingDocker(tracker)
+    )
+    FakeReporter.instances = []
+    monkeypatch.setattr("runner.executor.TaskReporter", FakeReporter)
+
+    executor = TaskExecutor(
+        config=make_config(tmp_path),
+        client=client,
+        crate_downloader=FakeDownloader(),
+        task_cache=FakeTaskCache(task_dir=task_dir),
+    )
+
+    first = asyncio.create_task(
+        executor.execute_claimed_job(
+            make_claimed(job_id=30, lease_token="old-lease-token")
+        )
+    )
+    await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+    second = asyncio.create_task(
+        executor.execute_claimed_job(
+            make_claimed(job_id=30, lease_token="new-lease-token")
+        )
+    )
+    await asyncio.wait_for(second, timeout=3.0)
+
+    release_first.set()
+    await asyncio.wait_for(first, timeout=3.0)
+
+    assert len(workspace_dirs) == 2
+    assert workspace_dirs[0] != workspace_dirs[1]
+
+
+async def _run_lease_loss_scenario(tmp_path, monkeypatch, reject_running_sync):
+    """Execute a job whose running syncs get rejected once the container runs."""
+    task_dir = make_task_dir(tmp_path)
+    docker_started = asyncio.Event()
+    docker_cancelled = asyncio.Event()
+
+    class BlockingDocker(FakeDocker):
+        async def run(self, **kwargs):
+            self.tracker["run_calls"].append(kwargs)
+            docker_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                docker_cancelled.set()
+                raise
+
+    tracker = new_tracker()
+    monkeypatch.setattr(
+        "runner.executor.DockerRunner", lambda **kwargs: BlockingDocker(tracker)
+    )
+    FakeReporter.instances = []
+    monkeypatch.setattr("runner.executor.TaskReporter", FakeReporter)
+
+    class LeaseLostClient(FakeClient):
+        async def sync_job(self, job_id, payload):
+            self.sync_payloads.append((job_id, payload.copy()))
+            if payload["status"] == "running":
+                await docker_started.wait()
+                return await reject_running_sync(payload)
+            return {
+                "synced": True,
+                "last_sync_seq": payload["sync_seq"],
+                "status": "failed",
+            }
+
+    client = LeaseLostClient()
+    executor = TaskExecutor(
+        config=make_config(tmp_path),
+        client=client,
+        crate_downloader=FakeDownloader(),
+        task_cache=FakeTaskCache(task_dir=task_dir),
+    )
+
+    await asyncio.wait_for(
+        executor.execute_claimed_job(make_claimed(job_id=31, lease_token="lost-lease")),
+        timeout=3.0,
+    )
+    return client, docker_started, docker_cancelled
+
+
+@pytest.mark.asyncio
+async def test_lease_rejection_stops_container_execution(tmp_path, monkeypatch):
+    """A 409 (lease reassigned/cleared by retry) must stop the container."""
+
+    async def reject_with_409(_payload):
+        request = httpx.Request("POST", "http://backend.invalid/sync")
+        response = httpx.Response(409, request=request)
+        raise httpx.HTTPStatusError(
+            "lease token mismatch", request=request, response=response
+        )
+
+    client, started, cancelled = await _run_lease_loss_scenario(
+        tmp_path, monkeypatch, reject_with_409
+    )
+
+    assert started.is_set()
+    assert cancelled.is_set()
+    # The lost lease must not send a terminal sync with stale credentials.
+    assert terminal_payloads(client) == []
+
+
+@pytest.mark.asyncio
+async def test_non_running_status_stops_container_execution(tmp_path, monkeypatch):
+    """A backend-side state change (restart recovery, cancel) must stop it."""
+
+    async def reject_with_status(_payload):
+        return {"synced": False, "last_sync_seq": 0, "status": "failed"}
+
+    client, started, cancelled = await _run_lease_loss_scenario(
+        tmp_path, monkeypatch, reject_with_status
+    )
+
+    assert started.is_set()
+    assert cancelled.is_set()
+    assert terminal_payloads(client) == []

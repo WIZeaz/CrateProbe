@@ -50,14 +50,21 @@ When `RUNNER_WORKSPACE_DIR` is set to a path (default `/workspace`), the runner 
 ```
 ${RUNNER_WORKSPACE_DIR}/
 ├── logs/
-│   └── {job_id}-runner.log         # Runner-side log per job
+│   └── {job_id}-{lease_suffix}-runner.log   # Runner-side log per execution attempt
 ├── task_cache/                     # Downloaded task zips, extracted and keyed by task id/sha256
 └── jobs/
-    └── job{job_id}/                # Per-job workspace mounted into the container at the task's workspace path
+    └── job{job_id}-{lease_suffix}/ # Workspace for one execution attempt, mounted into the container
         ├── <crate source>          # Extracted crate contents with task zip files overlaid
         ├── stdout.log              # Container stdout
         └── stderr.log              # Container stderr
 ```
+
+`{lease_suffix}` is derived from the claim's lease token. Each claim executes in
+its own directory, so a retry never wipes the workspace of an attempt that is
+still running (for example a container the backend lost track of after a
+backend restart). Directories from earlier attempts of the same job are removed
+best-effort when a new attempt starts; failures are ignored because an orphaned
+container may still be writing into them.
 
 ## Communication Protocol
 
@@ -70,7 +77,7 @@ The runner communicates with the backend through the following endpoints:
   - `sync_seq` — Monotonically increasing sequence number for idempotency.
   - `status` — Job state (`running`, `completed`, `failed`, `timeout`, `oom`, `cancelled`, `runner_failed`).
   - `exit_code`, `message` — Optional terminal-state details.
-  The backend ACKs with `last_sync_seq`; the runner retries terminal syncs until ACKed.
+  The backend ACKs with `last_sync_seq` and the job's current `status`; the runner retries terminal syncs until ACKed. If a running sync is rejected with `404`/`409` (lease reassigned or cleared) or the returned status is no longer `running` (retry, cancel, restart recovery), the runner stops the container instead of continuing to write into the job workspace.
 - **`POST /api/runners/{runner_id}/jobs/{job_id}/files`** — Unified file push. JSON payload `{lease_token, path, mode, content, chunk_seq?}`; `mode="append"` (logs, ordered by `chunk_seq`) appends, `mode="full"` (watch files) overwrites.
 - **`POST /api/runners/{runner_id}/jobs/{job_id}/artifacts`** — Multipart upload of an artifact file after the job finishes.
 - **`POST /api/runners/{runner_id}/metrics`** — System metrics payload (`cpu_percent`, `memory_percent`, `disk_percent`, `active_tasks`).
