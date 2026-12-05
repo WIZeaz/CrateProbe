@@ -214,6 +214,52 @@ def test_list_jobs_filter_by_task_name(client, app):
     assert payload["total"] == 3
 
 
+def test_list_jobs_filter_by_started_at(client, app):
+    """Jobs are filtered by the date of their started_at timestamp."""
+    from datetime import datetime
+
+    from core.models import TaskStatus
+
+    task_id = create_task_definition(app)
+    db = app.state.scheduler.db
+    starts = [
+        datetime(2026, 1, 5, 12, 0, 0),
+        datetime(2026, 1, 10, 12, 0, 0),
+        datetime(2026, 1, 20, 12, 0, 0),
+    ]
+    ids = []
+    for index, started_at in enumerate(starts):
+        response = client.post(
+            "/api/jobs",
+            json={
+                "crate_name": f"crate{index}",
+                "version": "1.0.0",
+                "task_id": task_id,
+            },
+        )
+        job_id = response.json()["job_id"]
+        ids.append(job_id)
+        db.update_job_status(job_id, TaskStatus.RUNNING, started_at=started_at)
+
+    # A job that never started must be excluded from started_at filters.
+    client.post(
+        "/api/jobs",
+        json={"crate_name": "pending", "version": "1.0.0", "task_id": task_id},
+    )
+
+    payload = client.get(
+        "/api/jobs",
+        params={
+            "started_from": "2026-01-10",
+            "started_to": "2026-01-19",
+            "page_size": 100,
+        },
+    ).json()
+
+    assert payload["total"] == 1
+    assert [job["id"] for job in payload["items"]] == [ids[1]]
+
+
 def test_list_jobs_invalid_status_returns_422(client):
     response = client.get("/api/jobs", params={"status": "bogus"})
     assert response.status_code == 422

@@ -4,7 +4,7 @@ import base64
 import json
 import uuid
 import zipfile
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from contextlib import asynccontextmanager
 from fastapi import (
     Depends,
@@ -780,6 +780,8 @@ def create_app(config: Config, db_path: str) -> FastAPI:
         status_filter: Optional[TaskStatus] = Query(default=None, alias="status"),
         crate_name: Optional[str] = Query(default=None, max_length=200),
         task_name: Optional[str] = Query(default=None, max_length=200),
+        started_from: Optional[date] = Query(default=None),
+        started_to: Optional[date] = Query(default=None),
         sort_by: Literal[
             "id",
             "crate_name",
@@ -798,6 +800,8 @@ def create_app(config: Config, db_path: str) -> FastAPI:
             status=status_filter.value if status_filter else None,
             crate_name=crate_name,
             task_name=task_name,
+            started_from=started_from.isoformat() if started_from else None,
+            started_to=started_to.isoformat() if started_to else None,
             sort_by=sort_by,
             sort_dir=sort_dir,
             limit=page_size,

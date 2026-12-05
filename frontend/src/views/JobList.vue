@@ -14,9 +14,13 @@ import {
   formatRelativeTime,
 } from '../utils/format.js'
 import { exportJobsToXlsx } from '../utils/exportXlsx'
+import { VueDatePicker as DatePicker } from '@vuepic/vue-datepicker'
+import '@vuepic/vue-datepicker/dist/main.css'
+import { useTheme } from '../composables/useTheme'
 
 const router = useRouter()
 const route = useRoute()
+const { resolvedTheme } = useTheme()
 
 const PAGE_SIZE = 20
 
@@ -29,6 +33,7 @@ const error = ref(null)
 const statusFilter = ref('all')
 const crateSearch = ref('')
 const taskSearch = ref('')
+const startedRange = ref([])
 const sortOption = ref('created_at:desc')
 
 const selectedIds = ref(new Set())
@@ -68,7 +73,9 @@ const hasFilters = computed(
   () =>
     statusFilter.value !== 'all' ||
     crateSearch.value.trim() !== '' ||
-    taskSearch.value.trim() !== ''
+    taskSearch.value.trim() !== '' ||
+    startedRange.value?.[0] != null ||
+    startedRange.value?.[1] != null
 )
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
@@ -99,6 +106,8 @@ function queryParams() {
     status: statusFilter.value === 'all' ? null : statusFilter.value,
     crateName: crateSearch.value.trim() || null,
     taskName: taskSearch.value.trim() || null,
+    startedFrom: startedRange.value?.[0] || null,
+    startedTo: startedRange.value?.[1] || null,
     sortBy,
     sortDir,
   }
@@ -147,6 +156,7 @@ function clearFilters() {
   statusFilter.value = 'all'
   crateSearch.value = ''
   taskSearch.value = ''
+  startedRange.value = []
   router.replace({ query: {} })
   resetAndFetch()
 }
@@ -338,6 +348,23 @@ onUnmounted(() => {
             placeholder="Search task name"
             class="ui-input ui-input--sm w-44"
             @input="scheduleSearch"
+          />
+        </div>
+
+        <div>
+          <label for="started-range" class="ui-label">Started</label>
+          <DatePicker
+            v-model="startedRange"
+            class="started-range w-64"
+            range
+            auto-apply
+            placeholder="Any date"
+            model-type="yyyy-MM-dd"
+            :time-picker="false"
+            :formats="{ input: 'yyyy-MM-dd' }"
+            :dark="resolvedTheme === 'dark'"
+            :input-attrs="{ id: 'started-range' }"
+            @update:model-value="resetAndFetch"
           />
         </div>
 
@@ -652,3 +679,46 @@ onUnmounted(() => {
     </section>
   </div>
 </template>
+
+<style scoped>
+/* Map the datepicker onto the app's design tokens so it matches the
+   surrounding filter controls in both light and dark mode. */
+.started-range {
+  --dp-font-family: var(--font-sans);
+  --dp-font-size: 12px;
+  --dp-border-radius: 3px;
+  --dp-background-color: var(--color-field);
+  --dp-text-color: var(--color-ink);
+  --dp-primary-color: var(--color-signal);
+  --dp-primary-text-color: #ffffff;
+  --dp-border-color: var(--color-rule);
+  --dp-border-color-hover: var(--color-rule);
+  --dp-border-color-focus: var(--color-signal);
+  --dp-menu-border-color: var(--color-rule);
+  --dp-hover-color: var(--color-bench);
+  --dp-hover-text-color: var(--color-ink);
+  --dp-hover-icon-color: var(--color-signal);
+  --dp-icon-color: var(--color-muted);
+  --dp-secondary-color: var(--color-muted);
+  --dp-range-between-dates-background-color: color-mix(
+    in oklab,
+    var(--color-signal) 18%,
+    transparent
+  );
+  --dp-range-between-dates-text-color: var(--color-ink);
+  --dp-range-between-border-color: color-mix(
+    in oklab,
+    var(--color-signal) 18%,
+    transparent
+  );
+}
+
+.started-range :deep(.dp--input) {
+  min-height: 34px;
+}
+
+/* Dark-mode selected endpoints use dark text, matching .btn--primary. */
+.dark .started-range {
+  --dp-primary-text-color: #0b1113;
+}
+</style>

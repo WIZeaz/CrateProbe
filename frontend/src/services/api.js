@@ -79,6 +79,8 @@ export default {
     status = null,
     crateName = null,
     taskName = null,
+    startedFrom = null,
+    startedTo = null,
     sortBy = 'created_at',
     sortDir = 'desc',
   } = {}) {
@@ -91,6 +93,8 @@ export default {
     if (status && status !== 'all') params.status = status
     if (crateName) params.crate_name = crateName
     if (taskName) params.task_name = taskName
+    if (startedFrom) params.started_from = startedFrom
+    if (startedTo) params.started_to = startedTo
     const response = await api.get('/jobs', { params })
     return response.data
   },

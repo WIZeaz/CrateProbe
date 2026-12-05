@@ -604,6 +604,8 @@ class Database:
         status: Optional[str] = None,
         crate_name: Optional[str] = None,
         task_name: Optional[str] = None,
+        started_from: Optional[str] = None,
+        started_to: Optional[str] = None,
         sort_by: str = "created_at",
         sort_dir: str = "desc",
         limit: int = 20,
@@ -626,6 +628,12 @@ class Database:
         if task_name:
             where.append("task_name LIKE ? ESCAPE '\\'")
             params.append(f"%{self._escape_like(task_name)}%")
+        if started_from:
+            where.append("date(started_at) >= date(?)")
+            params.append(started_from)
+        if started_to:
+            where.append("date(started_at) <= date(?)")
+            params.append(started_to)
 
         where_sql = f" WHERE {' AND '.join(where)}" if where else ""
         cursor = self.conn.cursor()
