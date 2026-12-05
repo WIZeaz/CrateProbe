@@ -63,10 +63,38 @@ const sortOptions = [
   { value: 'runtime:asc', label: 'Shortest runtime' },
 ]
 
-// Seed the status filter from the URL (e.g. /jobs?status=failed).
-const statusParam = route.query.status
+// Seed every filter from the URL so returning from a job detail keeps them.
+const firstQuery = value => (Array.isArray(value) ? value[0] : value)
+const statusParam = firstQuery(route.query.status)
 if (statusParam && statusOptions.find(opt => opt.value === statusParam)) {
   statusFilter.value = statusParam
+}
+crateSearch.value = firstQuery(route.query.crate) || ''
+taskSearch.value = firstQuery(route.query.task) || ''
+const startedFrom = firstQuery(route.query.startedFrom)
+const startedTo = firstQuery(route.query.startedTo)
+if (startedFrom || startedTo) {
+  startedRange.value = [startedFrom || '', startedTo || '']
+}
+const sortParam = firstQuery(route.query.sort)
+if (sortParam && sortOptions.find(opt => opt.value === sortParam)) {
+  sortOption.value = sortParam
+}
+const pageParam = parseInt(firstQuery(route.query.page), 10)
+if (Number.isInteger(pageParam) && pageParam > 1) {
+  page.value = pageParam
+}
+
+function syncQuery() {
+  const query = {}
+  if (statusFilter.value !== 'all') query.status = statusFilter.value
+  if (crateSearch.value.trim()) query.crate = crateSearch.value.trim()
+  if (taskSearch.value.trim()) query.task = taskSearch.value.trim()
+  if (startedRange.value?.[0]) query.startedFrom = startedRange.value[0]
+  if (startedRange.value?.[1]) query.startedTo = startedRange.value[1]
+  if (sortOption.value !== 'created_at:desc') query.sort = sortOption.value
+  if (page.value > 1) query.page = String(page.value)
+  router.replace({ query })
 }
 
 const hasFilters = computed(
@@ -125,6 +153,7 @@ async function fetchJobs({ silent = false } = {}) {
     // step back to the last page and refetch.
     if (jobs.value.length === 0 && total.value > 0 && page.value > 1) {
       page.value = Math.max(1, Math.ceil(total.value / PAGE_SIZE))
+      syncQuery()
       return fetchJobs({ silent })
     }
 
@@ -144,6 +173,7 @@ async function fetchJobs({ silent = false } = {}) {
 function resetAndFetch() {
   selectedIds.value = new Set()
   page.value = 1
+  syncQuery()
   fetchJobs()
 }
 
@@ -157,7 +187,6 @@ function clearFilters() {
   crateSearch.value = ''
   taskSearch.value = ''
   startedRange.value = []
-  router.replace({ query: {} })
   resetAndFetch()
 }
 
@@ -166,6 +195,7 @@ function goToPage(nextPage) {
   if (clamped === page.value) return
   selectedIds.value = new Set()
   page.value = clamped
+  syncQuery()
   fetchJobs()
 }
 
@@ -262,9 +292,6 @@ function handleJobUpdate() {
 }
 
 function onStatusChange() {
-  router.replace({
-    query: statusFilter.value === 'all' ? {} : { status: statusFilter.value },
-  })
   resetAndFetch()
 }
 
